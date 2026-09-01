@@ -1,5 +1,6 @@
 import io
 import logging
+from datetime import date
 from telegram import Update
 from telegram.ext import ContextTypes
 from db.queries import get_user, get_entries_for_export
@@ -8,6 +9,182 @@ from utils import fmt
 
 logger = logging.getLogger(__name__)
 
+
+# ── Palette ──────────────────────────────────────────────────────────────────
+
+_NAV  = "1F4E79"   # dark navy  — title / total rows
+_MED  = "2E75B6"   # medium blue — subtitle / header rows
+_ALT  = "DEEAF1"   # pale blue  — alternate data rows
+_WH   = "FFFFFF"   # white
+
+
+def _fill(hex_color: str):
+    from openpyxl.styles import PatternFill
+    return PatternFill("solid", fgColor=hex_color)
+
+
+def _font(bold=False, color=_WH, size=11):
+    from openpyxl.styles import Font
+    return Font(bold=bold, color=color, size=size)
+
+
+def _border(top=False, bottom=False, thick_bottom=False):
+    from openpyxl.styles import Border, Side
+    thin  = Side(style="thin",   color="AAAAAA")
+    thick = Side(style="medium", color="1F4E79")
+    return Border(
+        left=thin, right=thin,
+        top=thick   if top          else (thin if False else None),
+        bottom=thick if thick_bottom else (thin if bottom else None),
+    )
+
+
+def _align(horizontal="left", vertical="center", wrap=False):
+    from openpyxl.styles import Alignment
+    return Alignment(horizontal=horizontal, vertical=vertical, wrap_text=wrap)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def _style_row(ws, row: int, cols: int, fill, font, border=None, align=None):
+    for c in range(1, cols + 1):
+        cell = ws.cell(row=row, column=c)
+        cell.fill = fill
+        cell.font = font
+        if border:
+            cell.border = border
+        if align:
+            cell.alignment = align
+
+
+def _merged_title(ws, row: int, cols: int, text: str, fill, font, align=None):
+    from openpyxl.utils import get_column_letter
+    ws.merge_cells(f"A{row}:{get_column_letter(cols)}{row}")
+    cell = ws.cell(row=row, column=1, value=text)
+    cell.fill = fill
+    cell.font = font
+    cell.alignment = align or _align("center")
+    ws.row_dimensions[row].height = 18
+
+
+# ── Build Ledger sheet ────────────────────────────────────────────────────────
+
+def _build_ledger_sheet(ws2, cat_totals: dict, currency: str, label: str):
+    from openpyxl.styles import Border, Side
+    from openpyxl.utils import get_column_letter
+
+    grand_total = sum(cat_totals.values())
+    num_cats    = len(cat_totals)
+
+    NAV_F   = _fill(_NAV)
+    MED_F   = _fill(_MED)
+    ALT_F   = _fill(_ALT)
+    WH_F    = _fill(_WH)
+    WH_BOLD = _font(bold=True, color=_WH, size=12)
+    WH_REG  = _font(bold=False, color=_WH, size=11)
+    NAV_B   = _font(bold=True,  color=_NAV, size=11)
+    BLK_REG = _font(bold=False, color="222222", size=11)
+    BLK_B   = _font(bold=True,  color="222222", size=11)
+
+    thin   = Side(style="thin",   color="AAAAAA")
+    medium = Side(style="medium", color=_NAV)
+    no_s   = Side(style=None)
+
+    def thin_border():
+        return Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    def header_border():
+        return Border(left=medium, right=medium, top=medium, bottom=medium)
+
+    def total_border():
+        return Border(left=medium, right=medium, top=medium, bottom=medium)
+
+    # ── Row 1: Report title ──────────────────────────────────────────────────
+    _merged_title(ws2, 1, 3, "SPENDING REPORT", NAV_F, _font(bold=True, color=_WH, size=14),
+                  _align("center"))
+    ws2.row_dimensions[1].height = 28
+
+    # ── Row 2: Period label ──────────────────────────────────────────────────
+    _merged_title(ws2, 2, 3, label.upper(), MED_F, _font(bold=True, color=_WH, size=11),
+                  _align("center"))
+    ws2.row_dimensions[2].height = 20
+
+    # ── Row 3: Generated date ────────────────────────────────────────────────
+    _merged_title(ws2, 3, 3, f"Generated: {date.today().isoformat()}", WH_F,
+                  _font(bold=False, color="555555", size=9), _align("center"))
+    ws2.row_dimensions[3].height = 16
+
+    # ── Row 4: blank spacer ──────────────────────────────────────────────────
+    ws2.row_dimensions[4].height = 8
+
+    # ── Row 5: column headers ────────────────────────────────────────────────
+    headers = ["CATEGORY", f"AMOUNT  ({currency})", "% OF TOTAL"]
+    for c, h in enumerate(headers, 1):
+        cell = ws2.cell(row=5, column=c, value=h)
+        cell.fill = NAV_F
+        cell.font = WH_BOLD
+        cell.border = header_border()
+        cell.alignment = _align("center")
+    ws2.row_dimensions[5].height = 20
+
+    # ── Rows 6 … : data rows ─────────────────────────────────────────────────
+    sorted_cats = sorted(cat_totals.items(), key=lambda x: x[1], reverse=True)
+    for i, (cat, total) in enumerate(sorted_cats):
+        r       = 6 + i
+        pct     = (total / grand_total * 100) if grand_total else 0.0
+        row_fill = ALT_F if i % 2 == 1 else WH_F
+
+        ws2.cell(row=r, column=1, value=cat.title()).fill = row_fill
+        ws2.cell(row=r, column=2, value=round(total, 2)).fill = row_fill
+        ws2.cell(row=r, column=3, value=round(pct, 1)).fill  = row_fill
+
+        ws2.cell(row=r, column=1).font      = BLK_REG
+        ws2.cell(row=r, column=2).font      = BLK_REG
+        ws2.cell(row=r, column=3).font      = BLK_REG
+
+        ws2.cell(row=r, column=1).alignment = _align("left")
+        ws2.cell(row=r, column=2).alignment = _align("right")
+        ws2.cell(row=r, column=3).alignment = _align("center")
+
+        ws2.cell(row=r, column=2).number_format = "#,##0.00"
+        ws2.cell(row=r, column=3).number_format = '0.0"%"'
+
+        for c in range(1, 4):
+            ws2.cell(row=r, column=c).border = thin_border()
+
+        ws2.row_dimensions[r].height = 18
+
+    # ── Spacer row before total ───────────────────────────────────────────────
+    sep_r = 6 + num_cats
+    ws2.row_dimensions[sep_r].height = 6
+
+    # ── TOTAL row ─────────────────────────────────────────────────────────────
+    tot_r = sep_r + 1
+
+    ws2.cell(row=tot_r, column=1, value="TOTAL")
+    ws2.cell(row=tot_r, column=2, value=round(grand_total, 2))
+    ws2.cell(row=tot_r, column=3, value=100.0)
+
+    for c in range(1, 4):
+        cell = ws2.cell(row=tot_r, column=c)
+        cell.fill      = NAV_F
+        cell.font      = WH_BOLD
+        cell.border    = total_border()
+
+    ws2.cell(row=tot_r, column=1).alignment = _align("left")
+    ws2.cell(row=tot_r, column=2).alignment = _align("right")
+    ws2.cell(row=tot_r, column=3).alignment = _align("center")
+    ws2.cell(row=tot_r, column=2).number_format = "#,##0.00"
+    ws2.cell(row=tot_r, column=3).number_format = '0.0"%"'
+    ws2.row_dimensions[tot_r].height = 22
+
+    # ── Column widths ─────────────────────────────────────────────────────────
+    ws2.column_dimensions["A"].width = 22
+    ws2.column_dimensions["B"].width = 18
+    ws2.column_dimensions["C"].width = 14
+
+
+# ── Main builder ──────────────────────────────────────────────────────────────
 
 async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: str) -> None:
     try:
@@ -19,7 +196,6 @@ async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: s
         )
         return
 
-    # Respect history clear boundary
     cleared_at = user_row.get("history_cleared_at")
     if cleared_at:
         cleared_norm = str(cleared_at).replace(" ", "T")[:19]
@@ -45,7 +221,7 @@ async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: s
 
     wb = openpyxl.Workbook()
 
-    # ── Expenses sheet ──────────────────────────────────────────────────────
+    # ── Sheet 1: Expenses (transaction log) ──────────────────────────────────
     ws = wb.active
     ws.title = "Expenses"
 
@@ -72,32 +248,20 @@ async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: s
             ws.cell(row=row_num, column=5, value=entry["raw_message"])
             row_num += 1
 
+    col_widths = [12, 14, 22, 14, 35]
     for col in range(1, len(headers) + 1):
-        ws.column_dimensions[get_column_letter(col)].width = [12, 12, 20, 12, 30][col - 1]
+        ws.column_dimensions[get_column_letter(col)].width = col_widths[col - 1]
 
-    # ── Summary sheet ───────────────────────────────────────────────────────
-    ws2 = wb.create_sheet("Summary")
-    ws2.cell(row=1, column=1, value="Category").font = Font(bold=True)
-    ws2.cell(row=1, column=2, value=f"Amount ({currency})").font = Font(bold=True)
+    # ── Sheet 2: Ledger (balance-sheet style) ────────────────────────────────
+    ws2 = wb.create_sheet("Ledger")
 
     cat_totals: dict[str, float] = {}
     for entry in entries:
         cat_totals[entry["category"]] = cat_totals.get(entry["category"], 0.0) + entry["total_amount"]
 
-    for i, (cat, total) in enumerate(
-        sorted(cat_totals.items(), key=lambda x: x[1], reverse=True), start=2
-    ):
-        ws2.cell(row=i, column=1, value=cat)
-        ws2.cell(row=i, column=2, value=total)
+    _build_ledger_sheet(ws2, cat_totals, currency, label)
 
-    total_row = len(cat_totals) + 2
-    ws2.cell(row=total_row, column=1, value="TOTAL").font = Font(bold=True)
-    ws2.cell(row=total_row, column=2, value=sum(cat_totals.values())).font = Font(bold=True)
-
-    for col in (1, 2):
-        ws2.column_dimensions[get_column_letter(col)].width = 18
-
-    # ── Send ────────────────────────────────────────────────────────────────
+    # ── Send ──────────────────────────────────────────────────────────────────
     buf = io.BytesIO()
     wb.save(buf)
     buf.seek(0)
@@ -109,7 +273,8 @@ async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: s
     await reply_document_fn(
         document=buf,
         filename=filename,
-        caption=f"{label} — {fmt(grand_total, currency)} total across {len(entries)} entries",
+        caption=f"*{label}* — {fmt(grand_total, currency)} total across {len(entries)} entries",
+        parse_mode="Markdown",
     )
 
 
