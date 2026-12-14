@@ -1,3 +1,4 @@
+import calendar
 import io
 import logging
 from datetime import date
@@ -184,6 +185,184 @@ def _build_ledger_sheet(ws2, cat_totals: dict, currency: str, label: str):
     ws2.column_dimensions["C"].width = 14
 
 
+# ── Build Monthly Summary sheet ───────────────────────────────────────────────
+
+def _build_monthly_sheet(ws3, entries: list[dict], currency: str, label: str):
+    from openpyxl.styles import Border, Side
+
+    # Group entries by (year, month) → category → total
+    monthly: dict[tuple, dict[str, float]] = {}
+    for entry in entries:
+        d  = entry["date"]  # "YYYY-MM-DD"
+        ym = (int(d[:4]), int(d[5:7]))
+        monthly.setdefault(ym, {})
+        cat = entry["category"]
+        monthly[ym][cat] = monthly[ym].get(cat, 0.0) + entry["total_amount"]
+
+    # Year-level totals by category
+    year_totals: dict[str, float] = {}
+    for cats in monthly.values():
+        for cat, amt in cats.items():
+            year_totals[cat] = year_totals.get(cat, 0.0) + amt
+    grand_total = sum(year_totals.values())
+
+    NAV_F   = _fill(_NAV)
+    MED_F   = _fill(_MED)
+    ALT_F   = _fill(_ALT)
+    WH_F    = _fill(_WH)
+    WH_BOLD = _font(bold=True, color=_WH, size=12)
+    BLK_REG = _font(bold=False, color="222222", size=11)
+
+    thin   = Side(style="thin",   color="AAAAAA")
+    medium = Side(style="medium", color=_NAV)
+
+    def thin_b():
+        return Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    def med_b():
+        return Border(left=medium, right=medium, top=medium, bottom=medium)
+
+    COLS = 3
+
+    # ── Sheet header ─────────────────────────────────────────────────────────
+    _merged_title(ws3, 1, COLS, "MONTHLY SPENDING BREAKDOWN", NAV_F,
+                  _font(bold=True, color=_WH, size=14), _align("center"))
+    ws3.row_dimensions[1].height = 28
+
+    _merged_title(ws3, 2, COLS, label.upper(), MED_F,
+                  _font(bold=True, color=_WH, size=11), _align("center"))
+    ws3.row_dimensions[2].height = 20
+
+    _merged_title(ws3, 3, COLS, f"Generated: {date.today().isoformat()}", WH_F,
+                  _font(bold=False, color="555555", size=9), _align("center"))
+    ws3.row_dimensions[3].height = 16
+    ws3.row_dimensions[4].height = 8
+
+    row = 5
+
+    for ym in sorted(monthly.keys()):
+        yr, mo       = ym
+        month_name   = calendar.month_name[mo]
+        month_label  = f"{month_name} {yr}"
+        month_cats   = monthly[ym]
+        month_total  = sum(month_cats.values())
+
+        # Month title
+        _merged_title(ws3, row, COLS, month_label.upper(), MED_F,
+                      _font(bold=True, color=_WH, size=11), _align("left"))
+        ws3.row_dimensions[row].height = 20
+        row += 1
+
+        # Column headers
+        for c, h in enumerate(["CATEGORY", f"AMOUNT  ({currency})", "% OF MONTH"], 1):
+            cell = ws3.cell(row=row, column=c, value=h)
+            cell.fill      = NAV_F
+            cell.font      = _font(bold=True, color=_WH, size=11)
+            cell.border    = med_b()
+            cell.alignment = _align("center")
+        ws3.row_dimensions[row].height = 18
+        row += 1
+
+        # Category rows
+        for i, (cat, amt) in enumerate(sorted(month_cats.items(), key=lambda x: x[1], reverse=True)):
+            pct      = (amt / month_total * 100) if month_total else 0.0
+            row_fill = ALT_F if i % 2 == 1 else WH_F
+
+            ws3.cell(row=row, column=1, value=cat.title()).fill = row_fill
+            ws3.cell(row=row, column=2, value=round(amt, 2)).fill = row_fill
+            ws3.cell(row=row, column=3, value=round(pct, 1)).fill = row_fill
+
+            ws3.cell(row=row, column=1).font      = BLK_REG
+            ws3.cell(row=row, column=2).font      = BLK_REG
+            ws3.cell(row=row, column=3).font      = BLK_REG
+            ws3.cell(row=row, column=1).alignment = _align("left")
+            ws3.cell(row=row, column=2).alignment = _align("right")
+            ws3.cell(row=row, column=3).alignment = _align("center")
+            ws3.cell(row=row, column=2).number_format = "#,##0.00"
+            ws3.cell(row=row, column=3).number_format = '0.0"%"'
+            for c in range(1, COLS + 1):
+                ws3.cell(row=row, column=c).border = thin_b()
+            ws3.row_dimensions[row].height = 18
+            row += 1
+
+        # Month total
+        ws3.cell(row=row, column=1, value=f"{month_name.upper()} TOTAL")
+        ws3.cell(row=row, column=2, value=round(month_total, 2))
+        ws3.cell(row=row, column=3, value=100.0)
+        for c in range(1, COLS + 1):
+            cell = ws3.cell(row=row, column=c)
+            cell.fill   = NAV_F
+            cell.font   = WH_BOLD
+            cell.border = med_b()
+        ws3.cell(row=row, column=1).alignment = _align("left")
+        ws3.cell(row=row, column=2).alignment = _align("right")
+        ws3.cell(row=row, column=3).alignment = _align("center")
+        ws3.cell(row=row, column=2).number_format = "#,##0.00"
+        ws3.cell(row=row, column=3).number_format = '0.0"%"'
+        ws3.row_dimensions[row].height = 20
+        row += 1
+
+        # Spacer between months
+        ws3.row_dimensions[row].height = 10
+        row += 1
+
+    # ── Year Total section ────────────────────────────────────────────────────
+    _merged_title(ws3, row, COLS, "YEAR TOTAL SUMMARY", NAV_F,
+                  _font(bold=True, color=_WH, size=12), _align("center"))
+    ws3.row_dimensions[row].height = 22
+    row += 1
+
+    for c, h in enumerate(["CATEGORY", f"AMOUNT  ({currency})", "% OF TOTAL"], 1):
+        cell = ws3.cell(row=row, column=c, value=h)
+        cell.fill      = NAV_F
+        cell.font      = _font(bold=True, color=_WH, size=11)
+        cell.border    = med_b()
+        cell.alignment = _align("center")
+    ws3.row_dimensions[row].height = 18
+    row += 1
+
+    for i, (cat, amt) in enumerate(sorted(year_totals.items(), key=lambda x: x[1], reverse=True)):
+        pct      = (amt / grand_total * 100) if grand_total else 0.0
+        row_fill = ALT_F if i % 2 == 1 else WH_F
+
+        ws3.cell(row=row, column=1, value=cat.title()).fill = row_fill
+        ws3.cell(row=row, column=2, value=round(amt, 2)).fill = row_fill
+        ws3.cell(row=row, column=3, value=round(pct, 1)).fill = row_fill
+
+        ws3.cell(row=row, column=1).font      = BLK_REG
+        ws3.cell(row=row, column=2).font      = BLK_REG
+        ws3.cell(row=row, column=3).font      = BLK_REG
+        ws3.cell(row=row, column=1).alignment = _align("left")
+        ws3.cell(row=row, column=2).alignment = _align("right")
+        ws3.cell(row=row, column=3).alignment = _align("center")
+        ws3.cell(row=row, column=2).number_format = "#,##0.00"
+        ws3.cell(row=row, column=3).number_format = '0.0"%"'
+        for c in range(1, COLS + 1):
+            ws3.cell(row=row, column=c).border = thin_b()
+        ws3.row_dimensions[row].height = 18
+        row += 1
+
+    # Grand total
+    ws3.cell(row=row, column=1, value="GRAND TOTAL")
+    ws3.cell(row=row, column=2, value=round(grand_total, 2))
+    ws3.cell(row=row, column=3, value=100.0)
+    for c in range(1, COLS + 1):
+        cell = ws3.cell(row=row, column=c)
+        cell.fill   = NAV_F
+        cell.font   = WH_BOLD
+        cell.border = med_b()
+    ws3.cell(row=row, column=1).alignment = _align("left")
+    ws3.cell(row=row, column=2).alignment = _align("right")
+    ws3.cell(row=row, column=3).alignment = _align("center")
+    ws3.cell(row=row, column=2).number_format = "#,##0.00"
+    ws3.cell(row=row, column=3).number_format = '0.0"%"'
+    ws3.row_dimensions[row].height = 22
+
+    ws3.column_dimensions["A"].width = 22
+    ws3.column_dimensions["B"].width = 18
+    ws3.column_dimensions["C"].width = 14
+
+
 # ── Main builder ──────────────────────────────────────────────────────────────
 
 async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: str) -> None:
@@ -260,6 +439,12 @@ async def send_report(reply_fn, reply_document_fn, user_row: dict, period_arg: s
         cat_totals[entry["category"]] = cat_totals.get(entry["category"], 0.0) + entry["total_amount"]
 
     _build_ledger_sheet(ws2, cat_totals, currency, label)
+
+    # ── Sheet 3: Monthly Summary (when entries span 2+ months) ───────────────
+    distinct_months = {e["date"][:7] for e in entries}
+    if len(distinct_months) >= 2:
+        ws3 = wb.create_sheet("Monthly Summary")
+        _build_monthly_sheet(ws3, entries, currency, label)
 
     # ── Send ──────────────────────────────────────────────────────────────────
     buf = io.BytesIO()
